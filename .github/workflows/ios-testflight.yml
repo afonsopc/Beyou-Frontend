@@ -366,7 +366,16 @@ jobs:
               console.log(`Created profile ${p.attributes.uuid}`);
               // Only "CI App Store <this bundle id>" profiles reach this list
               // (fetched through this bundle id), so other apps are never touched.
-              for (const old of stale) await api("DELETE", `/v1/profiles/${old.id}`).catch((e) => console.log(`::warning::${e.message}`));
+              // Checked once more right before each delete: the profile's own bundle id must be
+              // exactly this one and its name must carry our prefix. Anything else is left alone.
+              for (const old of stale) {
+                const owner = (await api("GET", `/v1/profiles/${old.id}/bundleId`)).data;
+                if (owner?.attributes?.identifier !== BUNDLE_ID || !(old.attributes.name || "").startsWith(`${PREFIX} `)) {
+                  console.log(`::warning::not deleting profile ${old.id}: it is not a CI profile of ${BUNDLE_ID}`);
+                  continue;
+                }
+                await api("DELETE", `/v1/profiles/${old.id}`).catch((e) => console.log(`::warning::${e.message}`));
+              }
             }
             // Before the files are written, so the cleanup step can find them.
             fs.appendFileSync(GITHUB_OUTPUT, `name=${p.attributes.name}\nuuid=${p.attributes.uuid}\n`);
