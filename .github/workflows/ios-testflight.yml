@@ -6,38 +6,49 @@ name: iOS TestFlight release
 #
 # Manual only (workflow_dispatch):
 #   gh workflow run ios-testflight.yml --ref <branch with this file> \
-#     -f ref=<branch/tag/sha to build> -f upload=true
+#     -f ref=<branch of this repo to build> -f upload=true
+#
+# Only BRANCHES of this repository can be built: a SHA, a tag or a ref that is
+# not a branch here is refused before any job sees the Apple credentials. The
+# signing job runs the build scripts of that branch with the certificate and
+# the API key installed, so dispatching is a release action: keep the Apple
+# secrets in the `testflight` environment and protect it (Settings ->
+# Environments -> testflight: required reviewers and/or "Selected branches" for
+# the branches that may dispatch it).
 #
 # Xcode: the iOS 27 SDK (Xcode 27) breaks Expo SDK 56 (expo-modules-jsi and
 # pods with an iOS deployment target below 15 fail to compile, and UIKit traps
 # at launch because SDK 56's AppDelegate does not adopt the UIScene
-# lifecycle). Both jobs therefore pin the newest Xcode 26 on the runner image. An app
-# built with the iOS 26 SDK is accepted by App Store Connect and runs on iOS 27
-# devices and simulators. Move to Xcode 27 with the Expo SDK that ships scene
-# support (see apps/mobile/AGENTS.md, "iOS (App Store build)").
+# lifecycle). Both jobs therefore pin the newest Xcode 26 on the runner image.
+# An app built with the iOS 26 SDK is accepted by App Store Connect and runs on
+# iOS 27 devices and simulators. Move to Xcode 27 with the Expo SDK that ships
+# scene support (see apps/mobile/AGENTS.md, "iOS (App Store build)"); App Store
+# Connect requires the iOS 27 SDK for uploads from April 2027.
 #
-# Build number: CFBundleVersion = github.run_number + the repo Variable
-# IOS_BUILD_NUMBER_OFFSET (default 0) unless the `build_number` input is given. The run number of this workflow file only grows, so every
-# upload is higher than the last one (gaps are fine). It is counted per
-# workflow FILE: renaming this file restarts it at 1; if that happens, or the
-# app already has builds from elsewhere, set IOS_BUILD_NUMBER_OFFSET so the
-# automatic number starts above the last uploaded build. The marketing
-# version (CFBundleShortVersionString) stays whatever app.json says.
+# Build number (CFBundleVersion): the higher of (latest build number of the app
+# in App Store Connect + 1) and (github.run_number + the Variable
+# IOS_BUILD_NUMBER_OFFSET, default 0), unless the `build_number` input is
+# given. It never repeats an uploaded build, and a re-run of a run whose upload
+# never happened keeps its number. The marketing version
+# (CFBundleShortVersionString) stays whatever app.json says.
 #
-# One-time setup (repo Settings -> Secrets and variables -> Actions):
-#   App values, same names and contract as mobile-aab.yml (Variable OR Secret):
+# One-time setup:
+#   Repository VARIABLES (Settings -> Secrets and variables -> Actions ->
+#   Variables). These are inlined into the JS bundle, so anyone with the app can
+#   read them: they are public by nature and must never hold a real secret.
 #     EXPO_PUBLIC_API_URL, EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID,
 #     EXPO_PUBLIC_SENTRY_DSN (optional), PROD_POSTHOG_KEY / PROD_POSTHOG_HOST
 #     (optional), EXPO_PUBLIC_FEEDBACK_EMAIL (optional),
 #     EXPO_PUBLIC_GOOGLE_IOS_CLIENT_ID (optional: without it the iOS login
 #     screen shows Sign in with Apple and email only, no Google button).
-#   Apple (Secrets):
+#   Environment `testflight` SECRETS (Settings -> Environments -> testflight):
 #     APPLE_TEAM_ID          the 10-character Apple Developer team id
 #     ASC_KEY_ID             id of a TEAM App Store Connect API key (Users and
 #                            Access -> Integrations -> App Store Connect API ->
 #                            Team Keys) with the Admin role: it creates the
-#                            provisioning profile and uploads the build.
-#                            Individual keys cannot manage profiles.
+#                            provisioning profile, reads the build numbers and
+#                            uploads the build. Individual keys cannot manage
+#                            provisioning profiles.
 #     ASC_ISSUER_ID          issuer id shown on the same page
 #     ASC_KEY_P8             full contents of the AuthKey_<id>.p8 file
 #     IOS_DIST_P12_BASE64    base64 of a .p12 holding the "Apple Distribution"
@@ -45,28 +56,23 @@ name: iOS TestFlight release
 #                            (openssl pkcs12 -export -legacy ... | base64)
 #     IOS_DIST_P12_PASSWORD  the password of that .p12
 #
-# EXPO_PUBLIC_* values are inlined into the JS bundle, so they are readable by
-# anyone with the .ipa or the simulator artifact: never put a real secret in
-# one, wherever it is stored.
-#
 # Prerequisites in the Apple team: the explicit App ID (bundle id from app.json)
-# with Sign in with Apple enabled, and the app created in App Store Connect.
-#
-# Only people with write access can dispatch this, and the signing job runs the
-# build scripts of whatever `ref` they choose with the signing material
-# installed: treat dispatching as trusted, like a release.
+# with the Sign in with Apple capability, and the app created in App Store
+# Connect with that bundle id before the first upload.
 #
 # Signing is manual and deterministic: the certificate goes into a throwaway
-# keychain, an App Store provisioning profile named "CI App Store <bundle id>
-# <date>" is reused
-# (or created when missing, near expiry or lacking an entitlement) through the App
-# Store Connect API, and both are removed at the end of the job.
+# keychain and an App Store provisioning profile named
+# "CI App Store <bundle id> <date>" is reused, or created when none is valid,
+# through the App Store Connect API. Only older profiles with that prefix and
+# bundle id are ever deleted (after the new one is created and checked), never
+# profiles of other apps or made by hand. Keychain, key and profile are removed
+# from the runner at the end of the job.
 
 on:
   workflow_dispatch:
     inputs:
       ref:
-        description: "Git ref (branch, tag or SHA) to build. Empty = the branch this run was dispatched on"
+        description: "Branch of this repo to build. Empty = the branch this run was dispatched on"
         required: false
         default: ""
       upload:
@@ -74,7 +80,7 @@ on:
         type: boolean
         default: true
       build_number:
-        description: "CFBundleVersion (empty = automatic: run number + IOS_BUILD_NUMBER_OFFSET)"
+        description: "CFBundleVersion (empty = automatic, above every build already in App Store Connect)"
         required: false
         default: ""
       runner:
@@ -98,24 +104,43 @@ env:
   SENTRY_DISABLE_AUTO_UPLOAD: "true"
 
 jobs:
-  # Resolves the ref to one commit so both builds (and a re-run) use the same one.
+  # Turns the requested branch into one commit, shared by both builds (and by
+  # a re-run). Anything that is not a branch of this repo is refused here,
+  # before the signing job and its secrets are involved.
   resolve:
     name: Resolve commit
     runs-on: ubuntu-latest
     outputs:
       sha: ${{ steps.sha.outputs.sha }}
+      branch: ${{ steps.sha.outputs.branch }}
     steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ inputs.ref || github.sha }}
       - id: sha
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_REF: ${{ inputs.ref }}
+          REPO: ${{ github.repository }}
+          DISPATCH_REF: ${{ github.ref }}
         run: |
-          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-          echo "Building $(git rev-parse HEAD) (${{ inputs.ref || github.ref_name }})"
+          set -euo pipefail
+          REF="${INPUT_REF:-$DISPATCH_REF}"
+          REF="${REF#refs/heads/}"
+          case "$REF" in
+            refs/*|"") echo "::error::Only branches can be built, got '$REF'"; exit 1;;
+          esac
+          if printf %s "$REF" | grep -Eq '^[0-9a-f]{7,40}$'; then
+            echo "::error::'$REF' looks like a SHA; pass a branch of $REPO"; exit 1
+          fi
+          ENC=$(jq -rn --arg r "$REF" '$r|@uri')
+          SHA=$(gh api "repos/$REPO/branches/$ENC" -q .commit.sha 2>/dev/null) || {
+            echo "::error::'$REF' is not a branch of $REPO"; exit 1; }
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          echo "branch=$REF" >> "$GITHUB_OUTPUT"
+          echo "Building $REF at $SHA"
 
   ipa:
     name: App Store .ipa
     needs: resolve
+    environment: testflight
     runs-on: ${{ inputs.runner || 'macos-26' }}
     timeout-minutes: 90
     steps:
@@ -141,15 +166,57 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      # max(latest build in App Store Connect + 1, run number + offset): never a
+      # number that was already uploaded, whatever happened to earlier runs.
       - name: Set build number
         id: bn
         env:
           BN_INPUT: ${{ inputs.build_number }}
           OFFSET: ${{ vars.IOS_BUILD_NUMBER_OFFSET }}
+          RUN_NUMBER: ${{ github.run_number }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
         run: |
-          BN="$BN_INPUT"
-          if [ -z "$BN" ]; then BN=$(( ${{ github.run_number }} + ${OFFSET:-0} )); fi
-          case "$BN" in ''|*[!0-9]*) echo "::error::build_number must be a positive integer"; exit 1;; esac
+          set -euo pipefail
+          BUNDLE_ID=$(node -p 'require("./apps/mobile/app.json").expo.ios.bundleIdentifier')
+          LATEST=$(BUNDLE_ID="$BUNDLE_ID" node <<'EOF'
+          const crypto = require("node:crypto");
+          const { ASC_KEY_ID, ASC_ISSUER_ID, ASC_KEY_P8, BUNDLE_ID } = process.env;
+          const b64u = (s) => Buffer.from(s).toString("base64url");
+          const now = Math.floor(Date.now() / 1000);
+          const head = b64u(JSON.stringify({ alg: "ES256", kid: ASC_KEY_ID, typ: "JWT" }));
+          const body = b64u(JSON.stringify({ iss: ASC_ISSUER_ID, iat: now, exp: now + 600, aud: "appstoreconnect-v1" }));
+          const sig = crypto.sign("sha256", Buffer.from(`${head}.${body}`), { key: ASC_KEY_P8, dsaEncoding: "ieee-p1363" });
+          const auth = { Authorization: `Bearer ${head}.${body}.${sig.toString("base64url")}` };
+          const get = async (p) => {
+            const r = await fetch(`https://api.appstoreconnect.apple.com${p}`, { headers: auth });
+            if (!r.ok) throw new Error(`GET ${p.split("?")[0]} -> ${r.status} ${(await r.text()).slice(0, 300)}`);
+            return r.json();
+          };
+          (async () => {
+            const app = (await get(`/v1/apps?filter[bundleId]=${encodeURIComponent(BUNDLE_ID)}&limit=5`)).data
+              .find((a) => a.attributes.bundleId === BUNDLE_ID);
+            if (!app) throw new Error(`no App Store Connect app with bundle id ${BUNDLE_ID}: create it first`);
+            let max = 0;
+            let next = `/v1/builds?filter[app]=${app.id}&fields[builds]=version&limit=200`;
+            while (next) {
+              const r = await get(next);
+              for (const b of r.data) max = Math.max(max, parseInt(b.attributes.version, 10) || 0);
+              next = r.links?.next ? r.links.next.replace("https://api.appstoreconnect.apple.com", "") : null;
+            }
+            console.log(max);
+          })().catch((e) => { console.error(`::error::${e.message}`); process.exit(1); });
+          EOF
+          )
+          if [ -n "$BN_INPUT" ]; then
+            BN="$BN_INPUT"
+            case "$BN" in *[!0-9]*) echo "::error::build_number must be a positive integer"; exit 1;; esac
+            [ "$BN" -gt "$LATEST" ] || echo "::warning::build_number $BN is not above the latest uploaded build ($LATEST); the upload will be refused"
+          else
+            BN=$(( RUN_NUMBER + ${OFFSET:-0} ))
+            [ "$BN" -gt "$LATEST" ] || BN=$(( LATEST + 1 ))
+          fi
           VER=$(python3 - "$BN" <<'EOF'
           import json, sys
           p = "apps/mobile/app.json"
@@ -161,17 +228,18 @@ jobs:
           )
           echo "number=$BN" >> "$GITHUB_OUTPUT"
           echo "version=$VER" >> "$GITHUB_OUTPUT"
-          echo "### iOS $VER ($BN), $(git rev-parse --short HEAD) from \`${{ inputs.ref || github.ref_name }}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "Latest build in App Store Connect: $LATEST; this build: $BN"
+          echo "### iOS $VER ($BN), $(git rev-parse --short HEAD) from \`${{ needs.resolve.outputs.branch }}\`" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Write apps/mobile/.env
         env:
-          EXPO_PUBLIC_API_URL: ${{ vars.EXPO_PUBLIC_API_URL || secrets.EXPO_PUBLIC_API_URL }}
-          EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID: ${{ vars.EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID || secrets.EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID }}
-          EXPO_PUBLIC_GOOGLE_IOS_CLIENT_ID: ${{ vars.EXPO_PUBLIC_GOOGLE_IOS_CLIENT_ID || secrets.EXPO_PUBLIC_GOOGLE_IOS_CLIENT_ID }}
-          EXPO_PUBLIC_SENTRY_DSN: ${{ vars.EXPO_PUBLIC_SENTRY_DSN || secrets.EXPO_PUBLIC_SENTRY_DSN }}
-          EXPO_PUBLIC_POSTHOG_KEY: ${{ vars.PROD_POSTHOG_KEY || secrets.PROD_POSTHOG_KEY }}
-          EXPO_PUBLIC_POSTHOG_HOST: ${{ vars.PROD_POSTHOG_HOST || secrets.PROD_POSTHOG_HOST }}
-          EXPO_PUBLIC_FEEDBACK_EMAIL: ${{ vars.EXPO_PUBLIC_FEEDBACK_EMAIL || secrets.EXPO_PUBLIC_FEEDBACK_EMAIL }}
+          EXPO_PUBLIC_API_URL: ${{ vars.EXPO_PUBLIC_API_URL }}
+          EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID: ${{ vars.EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID }}
+          EXPO_PUBLIC_GOOGLE_IOS_CLIENT_ID: ${{ vars.EXPO_PUBLIC_GOOGLE_IOS_CLIENT_ID }}
+          EXPO_PUBLIC_SENTRY_DSN: ${{ vars.EXPO_PUBLIC_SENTRY_DSN }}
+          EXPO_PUBLIC_POSTHOG_KEY: ${{ vars.PROD_POSTHOG_KEY }}
+          EXPO_PUBLIC_POSTHOG_HOST: ${{ vars.PROD_POSTHOG_HOST }}
+          EXPO_PUBLIC_FEEDBACK_EMAIL: ${{ vars.EXPO_PUBLIC_FEEDBACK_EMAIL }}
         run: |
           [ -n "$EXPO_PUBLIC_API_URL" ] || { echo "::error::EXPO_PUBLIC_API_URL is not set"; exit 1; }
           : > apps/mobile/.env
@@ -264,7 +332,7 @@ jobs:
             if (!cert) throw new Error("the Apple Distribution certificate in IOS_DIST_P12_BASE64 is not in this team");
             const wanted = (ENT_KEYS || "").split(/\s+/).filter(Boolean);
             const found = (await api("GET", `/v1/bundleIds/${bundle.id}/profiles?limit=200`)).data
-              .filter((x) => (x.attributes.name || "").startsWith(PREFIX) && x.attributes.profileType === "IOS_APP_STORE");
+              .filter((x) => (x.attributes.name || "").startsWith(`${PREFIX} `) && x.attributes.profileType === "IOS_APP_STORE");
             const certsOf = async (x) => (await api("GET", `/v1/profiles/${x.id}/certificates?limit=50`)).data.map((c) => c.id);
             const soon = Date.now() + 7 * 86400e3;
             let p = null;
@@ -290,7 +358,14 @@ jobs:
                   certificates: { data: [{ type: "certificates", id: cert.id }] },
                 },
               } })).data;
+              const made = Buffer.from(p.attributes.profileContent || "", "base64").toString("latin1");
+              if (p.attributes.profileState !== "ACTIVE" || !made.includes(BUNDLE_ID) ||
+                  !wanted.every((k) => made.includes(`<key>${k}</key>`))) {
+                throw new Error(`new profile ${p.attributes.uuid} is not active or misses an entitlement; old ones kept`);
+              }
               console.log(`Created profile ${p.attributes.uuid}`);
+              // Only "CI App Store <this bundle id>" profiles reach this list
+              // (fetched through this bundle id), so other apps are never touched.
               for (const old of stale) await api("DELETE", `/v1/profiles/${old.id}`).catch((e) => console.log(`::warning::${e.message}`));
             }
             // Before the files are written, so the cleanup step can find them.
@@ -442,14 +517,16 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      # The simulator app is never uploaded, so it does not ask App Store Connect
+      # for the next number: it carries the run number, or build_number if given.
       - name: Set build number
         id: bn
         env:
           BN_INPUT: ${{ inputs.build_number }}
-          OFFSET: ${{ vars.IOS_BUILD_NUMBER_OFFSET }}
+          RUN_NUMBER: ${{ github.run_number }}
         run: |
-          BN="$BN_INPUT"
-          if [ -z "$BN" ]; then BN=$(( ${{ github.run_number }} + ${OFFSET:-0} )); fi
+          BN="${BN_INPUT:-$RUN_NUMBER}"
+          case "$BN" in ''|*[!0-9]*) echo "::error::build_number must be a positive integer"; exit 1;; esac
           VER=$(python3 - "$BN" <<'EOF'
           import json, sys
           p = "apps/mobile/app.json"
@@ -464,13 +541,13 @@ jobs:
 
       - name: Write apps/mobile/.env
         env:
-          EXPO_PUBLIC_API_URL: ${{ vars.EXPO_PUBLIC_API_URL || secrets.EXPO_PUBLIC_API_URL }}
-          EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID: ${{ vars.EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID || secrets.EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID }}
-          EXPO_PUBLIC_GOOGLE_IOS_CLIENT_ID: ${{ vars.EXPO_PUBLIC_GOOGLE_IOS_CLIENT_ID || secrets.EXPO_PUBLIC_GOOGLE_IOS_CLIENT_ID }}
-          EXPO_PUBLIC_SENTRY_DSN: ${{ vars.EXPO_PUBLIC_SENTRY_DSN || secrets.EXPO_PUBLIC_SENTRY_DSN }}
-          EXPO_PUBLIC_POSTHOG_KEY: ${{ vars.PROD_POSTHOG_KEY || secrets.PROD_POSTHOG_KEY }}
-          EXPO_PUBLIC_POSTHOG_HOST: ${{ vars.PROD_POSTHOG_HOST || secrets.PROD_POSTHOG_HOST }}
-          EXPO_PUBLIC_FEEDBACK_EMAIL: ${{ vars.EXPO_PUBLIC_FEEDBACK_EMAIL || secrets.EXPO_PUBLIC_FEEDBACK_EMAIL }}
+          EXPO_PUBLIC_API_URL: ${{ vars.EXPO_PUBLIC_API_URL }}
+          EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID: ${{ vars.EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID }}
+          EXPO_PUBLIC_GOOGLE_IOS_CLIENT_ID: ${{ vars.EXPO_PUBLIC_GOOGLE_IOS_CLIENT_ID }}
+          EXPO_PUBLIC_SENTRY_DSN: ${{ vars.EXPO_PUBLIC_SENTRY_DSN }}
+          EXPO_PUBLIC_POSTHOG_KEY: ${{ vars.PROD_POSTHOG_KEY }}
+          EXPO_PUBLIC_POSTHOG_HOST: ${{ vars.PROD_POSTHOG_HOST }}
+          EXPO_PUBLIC_FEEDBACK_EMAIL: ${{ vars.EXPO_PUBLIC_FEEDBACK_EMAIL }}
         run: |
           : > apps/mobile/.env
           for k in EXPO_PUBLIC_API_URL EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID EXPO_PUBLIC_GOOGLE_IOS_CLIENT_ID \
